@@ -1,0 +1,7 @@
+# 本地运行产生的文件，不入库
+etc/sub.json
+etc/sub.json.tmp
+etc/config.json
+etc/cache/
+etc/settings.lua
+ui/
