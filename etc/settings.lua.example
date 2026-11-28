@@ -1,0 +1,35 @@
+-- sbox 设置
+-- 改完执行：sbox gen && sbox restart
+
+return {
+  -- 订阅
+  sub_url = "https://example.com/your-subscription",
+  sub_ua  = "sing-box/1.14",   -- 该 UA 返回 sing-box 格式配置
+
+  -- 日志
+  log_level = "info",
+
+  -- 面板（sing-box 自带 clash_api + 静态 dashboard）
+  clash_api = {
+    listen = "0.0.0.0",
+    port   = 9090,
+    secret = "sbox",
+  },
+
+  -- TUN
+  -- auto_route = false 时只建网卡、不改系统路由，适合先在本地验证
+  tun = {
+    address        = "172.20.0.1/30",
+    mtu            = 9000,
+    interface_name = "sbox-tun",
+    auto_route     = false,
+    strict_route   = false,
+  },
+
+  -- 本地代理端口（HTTP/SOCKS 混合）
+  mixed_port = 7893,
+  socks_port = 7894,
+
+  -- sing-box 可执行文件
+  singbox = "/opt/open-box/bin/sing-box",
+}
