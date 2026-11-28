@@ -1,0 +1,266 @@
+#!/usr/bin/lua
+-- sbox —— 自用版 sing-box 管理工具
+-- 用法：sbox <命令>
+--   update    拉取订阅
+--   gen       生成配置
+--   start     启动
+--   stop      停止
+--   restart   重启
+--   status    查看状态
+--   test      通过本地代理端口测连通性
+--   show      打印当前配置概要
+
+local ROOT = "/opt/sbox"
+local ETC  = ROOT .. "/etc"
+
+local okjson, jsonc = pcall(require, "luci.jsonc")
+if not okjson then
+  io.stderr:write("缺少 luci.jsonc，无法处理 JSON\n")
+  os.exit(1)
+end
+
+local function readfile(p)
+  local f = io.open(p, "r")
+  if not f then return nil end
+  local s = f:read("*a")
+  f:close()
+  return s
+end
+
+local function writefile(p, s)
+  local f = assert(io.open(p, "w"))
+  f:write(s)
+  f:close()
+end
+
+local function exists(p)
+  local f = io.open(p, "r")
+  if f then f:close(); return true end
+  return false
+end
+
+local function sh(cmd)
+  local h = io.popen(cmd .. " 2>&1")
+  local out = h:read("*a")
+  h:close()
+  return out
+end
+
+local function load_settings()
+  local chunk = loadfile(ETC .. "/settings.lua")
+  if not chunk then
+    io.stderr:write("读不到 " .. ETC .. "/settings.lua\n")
+    os.exit(1)
+  end
+  return chunk()
+end
+
+local function die(msg)
+  io.stderr:write(msg .. "\n")
+  os.exit(1)
+end
+
+-- ---------- update ----------
+local function cmd_update()
+  local s = load_settings()
+  if not s.sub_url or s.sub_url == "" then die("settings.lua 里没有 sub_url") end
+  print("拉取订阅…")
+  local tmp = ETC .. "/sub.json.tmp"
+  local cmd = string.format(
+    "curl -fsSL --max-time 120 -A %q -o %q %q",
+    s.sub_ua or "sing-box/1.14", tmp, s.sub_url)
+  local out = sh(cmd)
+  if not exists(tmp) then
+    die("下载失败：" .. out)
+  end
+  local size = tonumber(sh("wc -c < " .. tmp):match("%d+")) or 0
+  if size < 100 then
+    os.remove(tmp)
+    die("订阅返回内容过短（" .. size .. " 字节），可能 UA 不对或订阅失效")
+  end
+  -- 校验是 JSON 且含 outbounds
+  local raw = readfile(tmp)
+  local obj = jsonc.parse(raw)
+  if type(obj) ~= "table" or type(obj.outbounds) ~= "table" then
+    os.remove(tmp)
+    die("订阅内容不是预期的 sing-box 配置（缺 outbounds）")
+  end
+  os.rename(tmp, ETC .. "/sub.json")
+  print(string.format("  已保存：%d 个出站，%d 字节", #obj.outbounds, size))
+end
+
+-- ---------- gen ----------
+local function find_outbound(list, typ)
+  for _, ob in ipairs(list) do
+    if ob.type == typ then return ob end
+  end
+  return nil
+end
+
+local function cmd_gen()
+  local s = load_settings()
+  local raw = readfile(ETC .. "/sub.json")
+  if not raw then die("没有订阅文件，先执行：sbox update") end
+  local cfg = jsonc.parse(raw)
+  if type(cfg) ~= "table" then die("订阅文件解析失败") end
+
+  -- 日志
+  cfg.log = { level = s.log_level or "info", timestamp = true }
+
+  -- 缓存路径
+  cfg.experimental = cfg.experimental or {}
+  local cf = cfg.experimental.cache_file or {}
+  cf.enabled = true
+  cf.path = ETC .. "/cache/cache.db"
+  cf.store_fakeip = true
+  if cf.cache_id == nil then cf.cache_id = "sbox" end
+  cfg.experimental.cache_file = cf
+
+  -- 面板
+  local ca = s.clash_api or {}
+  cfg.experimental.clash_api = {
+    external_controller = (ca.listen or "0.0.0.0") .. ":" .. tostring(ca.port or 9090),
+    secret = ca.secret or "",
+    external_ui = ROOT .. "/ui",
+  }
+
+  -- inbounds
+  cfg.inbounds = cfg.inbounds or {}
+  local tun = find_outbound(cfg.inbounds, "tun")
+  if not tun then
+    tun = { type = "tun", tag = "sbox-tun-in" }
+    table.insert(cfg.inbounds, tun)
+  end
+  local t = s.tun or {}
+  if t.address then tun.address = { t.address } end
+  if t.mtu then tun.mtu = t.mtu end
+  if t.interface_name then tun.interface_name = t.interface_name end
+  tun.auto_route = t.auto_route and true or false
+  tun.strict_route = t.strict_route and true or false
+
+  -- 本地代理端口
+  local mixed = find_outbound(cfg.inbounds, "mixed")
+  if mixed then mixed.listen_port = s.mixed_port or 7893 end
+  local socks = find_outbound(cfg.inbounds, "socks")
+  if socks then socks.listen_port = s.socks_port or 7894 end
+
+  -- 防御：去掉订阅里可能带的私有 DoH（对本机不可用）
+  if type(cfg.dns) == "table" and type(cfg.dns.servers) == "table" then
+    local kept = {}
+    for _, sv in ipairs(cfg.dns.servers) do
+      local tag = tostring(sv.tag or "")
+      if tag:match("^dns%-sub") then
+        print("  已移除订阅内的节点 DoH：" .. tag)
+      else
+        table.insert(kept, sv)
+      end
+    end
+    cfg.dns.servers = kept
+  end
+
+  writefile(ETC .. "/config.json", jsonc.stringify(cfg))
+  print("  已生成：" .. ETC .. "/config.json")
+end
+
+-- ---------- 服务控制 ----------
+local function svc(action)
+  local out = sh("/etc/init.d/sbox " .. action)
+  io.write(out)
+end
+
+local function cmd_status()
+  local out = sh("ps w | grep '[s]ing-box run' | grep sbox")
+  if out == "" then
+    print("sbox：未运行")
+  else
+    print("sbox：运行中")
+    io.write("  " .. out)
+  end
+  local ca = sh("curl -s -m 3 -o /dev/null -w '%{http_code}' http://127.0.0.1:9090/version")
+  print("  clash_api: " .. (ca:gsub("%s+$", "")))
+end
+
+local function cmd_test()
+  local s = load_settings()
+  local port = s.mixed_port or 7893
+  print("通过本地代理测试（端口 " .. port .. "）…")
+  local out = sh(string.format(
+    "curl -s -m 12 -x http://127.0.0.1:%d -o /dev/null -w '  HTTP %%{http_code}  %%{time_total}s' http://www.gstatic.com/generate_204",
+    port))
+  io.write(out .. "\n")
+end
+
+local function cmd_show()
+  local raw = readfile(ETC .. "/config.json")
+  if not raw then die("还没有配置，先执行：sbox gen") end
+  local cfg = jsonc.parse(raw)
+  print("出站：" .. #(cfg.outbounds or {}))
+  for _, ob in ipairs(cfg.outbounds or {}) do
+    if ob.type == "selector" or ob.type == "urltest" then
+      print(string.format("  [%s] %s  (%d 个成员)", ob.type, ob.tag, #(ob.outbounds or {})))
+    end
+  end
+  print("入站：")
+  for _, ib in ipairs(cfg.inbounds or {}) do
+    print(string.format("  %s  %s", ib.type, ib.tag or ""))
+  end
+  if cfg.experimental and cfg.experimental.clash_api then
+    print("面板：" .. cfg.experimental.clash_api.external_controller)
+  end
+end
+
+-- ---------- ui ----------
+local function cmd_ui()
+  local url = "https://github.com/MetaCubeX/metacubexd/releases/latest/download/compressed-dist.tgz"
+  local tmp = "/tmp/sbox-ui.tgz"
+  print("下载面板…")
+  local out = sh(string.format("curl -fsSL --max-time 180 -o %q %q", tmp, url))
+  if not exists(tmp) then die("下载失败：" .. out) end
+  local size = tonumber(sh("wc -c < " .. tmp):match("%d+")) or 0
+  if size < 10000 then
+    os.remove(tmp)
+    die("下载内容异常（" .. size .. " 字节）")
+  end
+  print(string.format("  %d 字节，解包到 %s/ui", size, ROOT))
+  sh("rm -rf " .. ROOT .. "/ui && mkdir -p " .. ROOT .. "/ui")
+  sh("tar xzf " .. tmp .. " -C " .. ROOT .. "/ui")
+  os.remove(tmp)
+  local n = tonumber(sh("find " .. ROOT .. "/ui -type f | wc -l"):match("%d+")) or 0
+  print("  完成，共 " .. n .. " 个文件")
+  print("  面板地址：http://<路由器IP>:" .. tostring((load_settings().clash_api or {}).port or 9090) .. "/ui/")
+  sh("/etc/init.d/sbox restart")
+end
+
+-- ---------- 入口 ----------
+local cmd = arg[1]
+local map = {
+  update  = cmd_update,
+  gen     = cmd_gen,
+  ui      = cmd_ui,
+  start   = function() svc("start") end,
+  stop    = function() svc("stop") end,
+  restart = function() svc("restart") end,
+  status  = cmd_status,
+  test    = cmd_test,
+  show    = cmd_show,
+}
+
+if not cmd or not map[cmd] then
+  print([[
+sbox —— 自用版 sing-box 管理
+
+  sbox update    拉取订阅
+  sbox gen       生成配置
+  sbox ui        下载/更新面板界面
+  sbox start     启动
+  sbox stop      停止
+  sbox restart   重启
+  sbox status    查看状态
+  sbox test      通过本地代理测连通性
+  sbox show      打印配置概要
+
+目录：]] .. ROOT .. "\n  设置：" .. ETC .. "/settings.lua")
+  os.exit(0)
+end
+
+map[cmd]()
